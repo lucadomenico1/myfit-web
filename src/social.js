@@ -28,9 +28,24 @@ export async function friendships(me) {
   const others = [...new Set(rows.map(r => r.requester === me ? r.addressee : r.requester))]
   const profs = others.length ? ok(await sb.from('profiles').select(PROFILE).in('id', others)) : []
   const map = Object.fromEntries(profs.map(p => [p.id, p]))
-  return rows.map(r => ({ ...r, other: map[r.requester === me ? r.addressee : r.requester] }))
+  const all = rows.map(r => ({ ...r, other: map[r.requester === me ? r.addressee : r.requester] }))
+  // Una sola riga per persona: se vi siete scritti a vicenda tiene quella accettata e cancella i doppioni
+  const byOther = new Map()
+  all.forEach(r => { const k = r.requester === me ? r.addressee : r.requester; byOther.set(k, [...(byOther.get(k) || []), r]) })
+  const keep = []
+  for (const list of byOther.values()) {
+    const best = list.find(r => r.status === 'accepted') || list[0]
+    keep.push(best)
+    list.filter(r => r.id !== best.id).forEach(r => { sb.from('friendships').delete().eq('id', r.id).then(() => { }, () => { }) })
+  }
+  return all.filter(r => keep.includes(r))
 }
-export const sendRequest = async (me, to) => ok(await sb.from('friendships').insert({ requester: me, addressee: to }))
+export async function sendRequest(me, to) {
+  // Se l'altra persona ti ha già scritto, accetta la sua richiesta invece di crearne una nuova
+  const ex = (await friendships(me)).find(r => r.requester === to || r.addressee === to)
+  if (!ex) return ok(await sb.from('friendships').insert({ requester: me, addressee: to }))
+  if (ex.status !== 'accepted' && ex.addressee === me) return acceptRequest(ex.id)
+}
 export const acceptRequest = async id => ok(await sb.from('friendships').update({ status: 'accepted' }).eq('id', id))
 export const removeFriendship = async id => ok(await sb.from('friendships').delete().eq('id', id))
 
