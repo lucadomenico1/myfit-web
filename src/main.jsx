@@ -9,6 +9,9 @@ import { Sheet, Spinner, ToastHost, Avatar, Confirm, toast } from './ui.jsx'
 import { WorkoutTab, ActiveWorkout } from './workout.jsx'
 import { FeedTab, ActivityTab, PostDetail } from './socialScreens.jsx'
 import { DietTab } from './diet.jsx'
+import { FriendProfile } from './friends.jsx'
+import { syncShared } from './social.js'
+import { findExercise } from './muscles.js'
 import { ProgressTab } from './stats.jsx'
 import { MEALS } from './food.js'
 import { MEASURES } from './body.jsx'
@@ -135,6 +138,12 @@ function Main({ me, profile, setProfile, email }) {
   const [tab, setTab] = useState(() => sessionStorage.getItem('tab') || 'workout')
   const [workoutOpen, setWorkoutOpen] = useState(true)
   const [post, setPost] = useState(null) // { id, refresh }
+  const [profileId, setProfileId] = useState(null)
+  // Statistiche e schede per gli amici: si aggiornano qualche secondo dopo ogni modifica
+  useEffect(() => {
+    const t = setTimeout(() => { syncShared(me, s, n => findExercise(n, s.custom)).catch(() => { }) }, 4000)
+    return () => clearTimeout(t)
+  }, [me, s.workouts, s.templates, s.settings.shareStats])
   const [requests, setRequests] = useState(0)
   // Conta le richieste di amicizia in arrivo (per il pallino rosso)
   useEffect(() => {
@@ -157,7 +166,7 @@ function Main({ me, profile, setProfile, email }) {
       {tab === 'workout' && <WorkoutTab me={me} />}
       {tab === 'diet' && <DietTab />}
       {tab === 'progress' && <ProgressTab me={me} />}
-      {tab === 'feed' && <FeedTab me={me} onOpenPost={openPost} requests={requests} onActivity={() => setActivity(true)} />}
+      {tab === 'feed' && <FeedTab me={me} onOpenPost={openPost} requests={requests} onActivity={() => setActivity(true)} onProfile={id => id && setProfileId(id)} />}
       {activity && <Sheet full onClose={() => setActivity(false)}><div style="overflow-y:auto;flex:1;margin:-14px -18px 0"><ActivityTab me={me} onOpenPost={openPost} onCount={setRequests} onClose={() => setActivity(false)} /></div></Sheet>}
       {tab === 'profile' && <ProfileTab me={me} profile={profile} setProfile={setProfile} email={email} />}
 
@@ -178,6 +187,7 @@ function Main({ me, profile, setProfile, email }) {
 
       {/* Resta montato anche quando è ridotto, così il timer di recupero continua */}
       <div style={workoutOpen ? '' : 'display:none'}><ActiveWorkout me={me} profile={profile} onMinimize={() => setWorkoutOpen(false)} /></div>
+      {profileId && <FriendProfile id={profileId} me={me} onClose={() => setProfileId(null)} onOpenPost={id => openPost(id)} />}
       {post && <PostDetail id={post.id} me={me} onClose={() => setPost(null)} onChanged={post.refresh} />}
       <ToastHost />
     </div>
@@ -232,6 +242,14 @@ function ProfileTab({ me, profile, setProfile, email }) {
       </div>
 
       <DataSection />
+
+      <div class="sub" style="margin:18px 4px 6px;font-weight:600">Amici</div>
+      <div class="card" style="padding:4px 14px">
+        <button class="list-item" style="width:100%;text-align:left" onClick={() => update(st => { st.settings.shareStats = st.settings.shareStats === false })}>
+          <div class="grow">Condividi statistiche e schede<div class="sub">Gli amici vedono quanti allenamenti fai, i record e le schede (per copiarle). Serve per le sfide. Dieta e peso restano privati.</div></div>
+          <Switch on={s.settings.shareStats !== false} />
+        </button>
+      </div>
 
       <div class="sub" style="margin:18px 4px 6px;font-weight:600">Account</div>
       <div class="card" style="padding:4px 14px">

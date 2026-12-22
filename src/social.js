@@ -1,7 +1,7 @@
 import { sb } from './supabase.js'
 
 // Stesse tabelle e stesso formato dei post dell'app Android
-const POST_SELECT = 'id,user_id,kind,title,body,data,photo_path,created_at,profiles!posts_user_id_fkey(id,username,display_name),likes(user_id),comments(count)'
+const POST_SELECT = 'id,user_id,kind,title,body,data,photo_path,created_at,profiles!posts_user_id_fkey(id,username,display_name),likes(user_id,emoji),comments(count)'
 const PROFILE = 'id,username,display_name'
 
 const ok = ({ data, error }) => { if (error) throw error; return data }
@@ -59,6 +59,7 @@ export async function getPost(id) {
 function toPost(r) {
   return {
     ...r, author: r.profiles, likeIds: (r.likes || []).map(l => l.user_id),
+    reactions: Object.fromEntries((r.likes || []).map(l => [l.user_id, l.emoji || '❤️'])),
     commentCount: r.comments?.[0]?.count || 0, data: r.data || {}
   }
 }
@@ -85,7 +86,11 @@ export async function photoUrl(path) {
   return data?.signedUrl
 }
 
-export const like = async (me, postId) => ok(await sb.from('likes').insert({ post_id: postId, user_id: me }))
+export const REACTIONS = ['❤️', '💪', '🔥', '👏', '😮']
+export const like = (me, postId) => react(me, postId, '❤️')
+export const react = async (me, postId, emoji) => ok(await sb.from('likes').upsert({ post_id: postId, user_id: me, emoji }, { onConflict: 'post_id,user_id' }))
+/** Conteggio per emoji, dalla più usata */
+export const reactionCounts = p => Object.entries(Object.values(p.reactions || {}).reduce((m, e) => ({ ...m, [e]: (m[e] || 0) + 1 }), {})).sort((a, b) => b[1] - a[1])
 export const unlike = async (me, postId) => ok(await sb.from('likes').delete().eq('post_id', postId).eq('user_id', me))
 
 export async function comments(postId) {
@@ -100,9 +105,9 @@ export async function activity(me) {
   const fr = await friendships(me)
   fr.filter(f => f.status !== 'accepted' && f.addressee === me).forEach(f =>
     out.push({ kind: 'request', who: nameOf(f.other), text: 'ti ha inviato una richiesta di amicizia', at: new Date().toISOString(), friendship: f }))
-  const likes = ok(await sb.from('likes').select(`post_id,user_id,created_at,profiles(${PROFILE}),posts!inner(user_id,title)`)
+  const likes = ok(await sb.from('likes').select(`post_id,user_id,emoji,created_at,profiles(${PROFILE}),posts!inner(user_id,title)`)
     .eq('posts.user_id', me).neq('user_id', me).order('created_at', { ascending: false }).limit(20))
-  likes.forEach(l => out.push({ kind: 'like', who: nameOf(l.profiles), text: `ha messo mi piace a "${l.posts?.title || ''}"`, postId: l.post_id, at: l.created_at }))
+  likes.forEach(l => out.push({ kind: 'like', who: nameOf(l.profiles), text: `${!l.emoji || l.emoji === '❤️' ? 'ha messo mi piace a' : 'ha reagito ' + l.emoji + ' a'} "${l.posts?.title || ''}"`, postId: l.post_id, at: l.created_at }))
   const cm = ok(await sb.from('comments').select(`post_id,user_id,text,created_at,profiles(${PROFILE}),posts!inner(user_id)`)
     .eq('posts.user_id', me).neq('user_id', me).order('created_at', { ascending: false }).limit(20))
   cm.forEach(c => out.push({ kind: 'comment', who: nameOf(c.profiles), text: `ha commentato: ${c.text}`, postId: c.post_id, at: c.created_at }))
@@ -130,4 +135,106 @@ export async function compressImage(file) {
   c.width = Math.round(img.width * scale); c.height = Math.round(img.height * scale)
   c.getContext('2d').drawImage(img, 0, 0, c.width, c.height)
   return await new Promise(res => c.toBlob(res, 'image/jpeg', 0.82))
+}
+
+// ---------------------------------------------------------------------
+// Profilo di un amico, schede condivise, sfide
+// ---------------------------------------------------------------------
+
+export async function friendProfile(id) {
+  const [prof, stats, templates, posts] = await Promise.all([
+    sb.from('profiles').select(PROFILE).eq('id', id).limit(1),
+    sb.from('profile_stats').select('data,updated_at').eq('user_id', id).limit(1),
+    sb.from('shared_templates').select('id,name,items').eq('user_id', id).order('name'),
+    sb.from('posts').select(POST_SELECT).eq('user_id', id).order('created_at', { ascending: false }).limit(20)
+  ])
+  return { profile: ok(prof)[0] || null, stats: ok(stats)[0]?.data || null, templates: ok(templates), posts: ok(posts).map(toPost) }
+}
+
+export async function challenges() {
+  const rows = ok(await sb.from('challenges').select('id,creator,title,metric,goal,starts_on,ends_on,challenge_members(user_id,status)').order('ends_on', { ascending: false }))
+  if (!rows.length) return []
+  const ids = [...new Set(rows.flatMap(r => (r.challenge_members || []).map(m => m.user_id)))]
+  const profs = ids.length ? ok(await sb.from('profiles').select(PROFILE).in('id', ids)) : []
+  const pmap = Object.fromEntries(profs.map(p => [p.id, p]))
+  const minStart = rows.map(r => r.starts_on).sort()[0]
+  const stats = ids.length ? ok(await sb.from('workout_stats').select('user_id,finished_at,minutes,sets,volume').in('user_id', ids).gte('finished_at', minStart + 'T00:00:00Z').limit(5000)) : []
+  const localDay = iso => { const d = new Date(iso); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}` }
+  return rows.map(r => {
+    const members = (r.challenge_members || []).map(m => {
+      const mine = stats.filter(x => x.user_id === m.user_id && localDay(x.finished_at) >= r.starts_on && localDay(x.finished_at) <= r.ends_on)
+      const progress = r.metric === 'workouts' ? mine.length : mine.reduce((t, x) => t + Number(r.metric === 'volume' ? x.volume : r.metric === 'sets' ? x.sets : x.minutes), 0)
+      return { ...m, profile: pmap[m.user_id], progress }
+    }).sort((a, b) => (b.status === 'joined') - (a.status === 'joined') || b.progress - a.progress)
+    return { ...r, members }
+  })
+}
+
+export async function createChallenge(me, { title, metric, goal, start, end, invite }) {
+  const c = ok(await sb.from('challenges').insert({ creator: me, title: title.trim(), metric, goal: goal || null, starts_on: start, ends_on: end }).select('id').single())
+  ok(await sb.from('challenge_members').insert([{ challenge_id: c.id, user_id: me, status: 'joined' }, ...invite.map(u => ({ challenge_id: c.id, user_id: u, status: 'invited' }))]))
+}
+export const joinChallenge = async (me, id) => ok(await sb.from('challenge_members').update({ status: 'joined' }).eq('challenge_id', id).eq('user_id', me))
+export const leaveChallenge = async (me, id) => ok(await sb.from('challenge_members').delete().eq('challenge_id', id).eq('user_id', me))
+export const deleteChallenge = async id => ok(await sb.from('challenges').delete().eq('id', id))
+
+export const METRICS = { workouts: 'Allenamenti', volume: 'Volume (kg)', sets: 'Serie', minutes: 'Minuti di allenamento' }
+
+// ---------------------------------------------------------------------
+// Condivisione con gli amici: riepiloghi allenamenti, statistiche, schede
+// (le righe della web app iniziano con "w", quelle dell'app Android con "s"/"t")
+// ---------------------------------------------------------------------
+
+const e1 = (kg, r) => (!kg || !r) ? 0 : r <= 1 ? kg : kg * (1 + r / 30)
+const monday = d => { d = new Date(d); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() - ((d.getDay() + 6) % 7)); return d.getTime() }
+
+export async function syncShared(me, state, findExercise) {
+  const off = state.settings.shareStats === false
+  const H = 'myfit_share_hash_' + me
+  if (off) {
+    if (localStorage.getItem(H) !== 'off') {
+      await sb.from('workout_stats').delete().eq('user_id', me).like('workout_id', 'w%')
+      await sb.from('shared_templates').delete().eq('user_id', me).like('id', 'w%')
+      await sb.from('profile_stats').delete().eq('user_id', me)
+      localStorage.setItem(H, 'off')
+    }
+    return
+  }
+  const done = state.workouts.filter(w => w.end)
+  const since = Date.now() - 120 * 86400000
+  const real = e => e.sets.filter(x => x.done && x.type !== 'W')
+  const rows = done.filter(w => w.start >= since).map(w => ({
+    user_id: me, workout_id: 'w' + w.id, finished_at: new Date(w.end).toISOString(),
+    minutes: Math.round((w.end - w.start) / 60000),
+    sets: w.exercises.reduce((t, e) => t + real(e).length, 0),
+    volume: Math.round(w.exercises.reduce((t, e) => t + (e.type === 'C' ? 0 : real(e).reduce((a, x) => a + (x.kg || 0) * (x.reps || 0), 0)), 0))
+  }))
+  const thisMon = monday(Date.now())
+  const wk = done.map(w => monday(w.start))
+  const weeks = Array.from({ length: 8 }, (_, i) => { const m = thisMon - (7 - i) * 7 * 86400000; return wk.filter(x => Math.abs(x - m) < 86400000 * 0.6).length })
+  const wset = new Set(wk.map(x => new Date(x).toDateString()))
+  let streak = 0, cur = new Date(thisMon)
+  if (!wset.has(cur.toDateString())) cur.setDate(cur.getDate() - 7)
+  while (wset.has(cur.toDateString())) { streak++; cur.setDate(cur.getDate() - 7) }
+  const best = {}
+  done.forEach(w => w.exercises.forEach(e => { if (e.type === 'C') return; real(e).forEach(x => { if (!x.kg || !x.reps) return; const v = e1(x.kg, x.reps); if (!best[e.name] || v > best[e.name].e1rm) best[e.name] = { name: e.name, kg: x.kg, reps: x.reps, e1rm: Math.round(v * 10) / 10 } }) }))
+  const stats = { total: done.length, weeks, streak, records: Object.values(best).sort((a, b) => b.e1rm - a.e1rm).slice(0, 12) }
+  const tRows = state.templates.map(t => ({
+    user_id: me, id: 'w' + t.id, name: (t.name || 'Scheda').slice(0, 80),
+    items: t.items.map(i => { const ex = findExercise(i.name); return { name: i.name, primary: ex.p || '', secondary: (ex.s || []).join(','), type: ex.t === 'C' ? 'CARDIO' : ex.t === 'B' ? 'BODYWEIGHT' : 'STRENGTH', sets: i.sets, reps: i.reps, repsMax: i.repsMax || null, rest: i.rest || null } })
+  }))
+  const hash = JSON.stringify([rows, stats, tRows]).length + ':' + JSON.stringify([rows, stats, tRows]).split('').reduce((h, c) => (h * 31 + c.charCodeAt(0)) | 0, 7)
+  if (localStorage.getItem(H) === hash) return
+  if (rows.length) ok(await sb.from('workout_stats').upsert(rows, { onConflict: 'user_id,workout_id' }))
+  const remote = ok(await sb.from('workout_stats').select('workout_id').eq('user_id', me).like('workout_id', 'w%'))
+  const keep = new Set(rows.map(r => r.workout_id))
+  const gone = remote.map(r => r.workout_id).filter(id => !keep.has(id))
+  if (gone.length) ok(await sb.from('workout_stats').delete().eq('user_id', me).in('workout_id', gone))
+  ok(await sb.from('profile_stats').upsert({ user_id: me, data: stats, updated_at: new Date().toISOString() }, { onConflict: 'user_id' }))
+  if (tRows.length) ok(await sb.from('shared_templates').upsert(tRows, { onConflict: 'user_id,id' }))
+  const rt = ok(await sb.from('shared_templates').select('id').eq('user_id', me).like('id', 'w%'))
+  const tkeep = new Set(tRows.map(r => r.id))
+  const tgone = rt.map(r => r.id).filter(id => !tkeep.has(id))
+  if (tgone.length) ok(await sb.from('shared_templates').delete().eq('user_id', me).in('id', tgone))
+  localStorage.setItem(H, hash)
 }

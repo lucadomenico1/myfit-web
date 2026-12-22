@@ -5,12 +5,13 @@ import * as api from './social.js'
 import { nameOf } from './social.js'
 import { errorText } from './supabase.js'
 import { fmtInt, timeAgo } from './store.js'
+import { ChallengesTab } from './friends.jsx'
 
 // =====================================================================
 // Feed + classifica
 // =====================================================================
 
-export function FeedTab({ me, onOpenPost, requests = 0, onActivity }) {
+export function FeedTab({ me, onOpenPost, requests = 0, onActivity, onProfile }) {
   const [posts, setPosts] = useState(null)
   const [err, setErr] = useState(null)
   const [seg, setSeg] = useState('feed')
@@ -27,12 +28,15 @@ export function FeedTab({ me, onOpenPost, requests = 0, onActivity }) {
     return () => document.removeEventListener('visibilitychange', vis)
   }, [load])
 
-  const toggleLike = async p => {
-    const liked = p.likeIds.includes(me)
-    const apply = l => setPosts(ps => ps.map(x => x.id === p.id ? { ...x, likeIds: l ? [...x.likeIds, me] : x.likeIds.filter(i => i !== me) } : x))
-    apply(!liked)
-    try { liked ? await api.unlike(me, p.id) : await api.like(me, p.id) } catch (e) { apply(liked); toast(errorText(e)) }
+  const reactTo = async (p, emoji) => {
+    const before = p.reactions || {}
+    const target = !emoji || before[me] === emoji ? null : emoji
+    const next = { ...before }; if (target) next[me] = target; else delete next[me]
+    const apply = r => setPosts(ps => ps.map(x => x.id === p.id ? { ...x, reactions: r, likeIds: Object.keys(r) } : x))
+    apply(next)
+    try { target ? await api.react(me, p.id, target) : await api.unlike(me, p.id) } catch (e) { apply(before); toast(errorText(e)) }
   }
+  const toggleLike = p => reactTo(p, p.likeIds.includes(me) ? null : '❤️')
 
   return (
     <div class="page">
@@ -46,15 +50,16 @@ export function FeedTab({ me, onOpenPost, requests = 0, onActivity }) {
       <div class="seg">
         <button class={seg === 'feed' ? 'on' : ''} onClick={() => setSeg('feed')}>Feed</button>
         <button class={seg === 'classifica' ? 'on' : ''} onClick={() => setSeg('classifica')}>Classifica</button>
+        <button class={seg === 'sfide' ? 'on' : ''} onClick={() => setSeg('sfide')}>Sfide</button>
         <button class={seg === 'amici' ? 'on' : ''} onClick={() => setSeg('amici')}>Persone</button>
       </div>
 
-      {seg === 'amici' ? <FriendsList me={me} onChanged={load} /> : err ? (
+      {seg === 'amici' ? <FriendsList me={me} onChanged={load} onProfile={onProfile} /> : seg === 'sfide' ? <ChallengesTab me={me} onProfile={onProfile} /> : err ? (
         <Empty icon="info" title="Impossibile caricare" text={err}><button class="btn sm" onClick={load}>Riprova</button></Empty>
       ) : posts == null ? <Spinner /> : seg === 'feed' ? (
         posts.length === 0 ? <Empty icon="users" title="Il feed è vuoto" text="Aggiungi un amico da 'Persone' o condividi il tuo primo allenamento." /> :
-          <div class="stack">{posts.map(p => <PostCard key={p.id} p={p} me={me} onLike={() => toggleLike(p)} onOpen={() => onOpenPost(p.id, load)} />)}</div>
-      ) : <Leaderboard posts={posts} me={me} />}
+          <div class="stack">{posts.map(p => <PostCard key={p.id} p={p} me={me} onLike={() => toggleLike(p)} onReact={e => reactTo(p, e)} onProfile={onProfile} onOpen={() => onOpenPost(p.id, load)} />)}</div>
+      ) : <Leaderboard posts={posts} me={me} onProfile={onProfile} />}
 
       {seg === 'feed' && <button class="fab" onClick={() => setWriting(true)}><Icon name="edit" size={18} /> Scrivi</button>}
       {writing && <WritePost me={me} onClose={() => setWriting(false)} onDone={() => { setWriting(false); load() }} />}
@@ -68,12 +73,15 @@ function Photo({ path }) {
   return url ? <img src={url} class="post-photo" loading="lazy" /> : <div class="post-photo" style="height:220px" />
 }
 
-export function PostCard({ p, me, onLike, onOpen, full }) {
+export function PostCard({ p, me, onLike, onOpen, full, onReact, onProfile }) {
   const d = p.data || {}
   const liked = p.likeIds.includes(me)
+  const mine = (p.reactions || {})[me]
+  const [picker, setPicker] = useState(false)
+  const counts = api.reactionCounts(p)
   return (
     <div class="card">
-      <div class="row">
+      <div class="row" style={onProfile ? 'cursor:pointer' : ''} onClick={() => onProfile?.(p.user_id)}>
         <Avatar profile={p.author} />
         <div class="grow">
           <div style="font-weight:600" class="ellipsis">{nameOf(p.author)}</div>
@@ -101,22 +109,29 @@ export function PostCard({ p, me, onLike, onOpen, full }) {
         )}
         {p.photo_path && <Photo path={p.photo_path} />}
       </div>
-      <div class="actions">
-        <button class={liked ? 'liked' : ''} onClick={onLike}><Icon name="heart" size={20} fill={liked ? 'currentColor' : 'none'} /> {p.likeIds.length || ''}</button>
+      <div class="actions" style="position:relative">
+        <button class={liked ? 'liked' : ''} onClick={onLike}>
+          {mine && mine !== '❤️' ? <span style="font-size:19px">{mine}</span> : <Icon name="heart" size={20} fill={liked ? 'currentColor' : 'none'} />}
+          {counts.length > 1 || (counts[0] && counts[0][0] !== '❤️') ? <span>{counts.map(([e, n]) => `${e} ${n}`).join('  ')}</span> : (p.likeIds.length || '')}
+        </button>
+        {onReact && <button onClick={() => setPicker(!picker)} aria-label="Reagisci"><span style="font-size:17px;filter:grayscale(1);opacity:.7">😊</span>+</button>}
+        {picker && <div style="position:absolute;bottom:34px;left:0;background:var(--card);border:1px solid var(--line);border-radius:999px;padding:4px;display:flex;gap:2px;box-shadow:0 6px 20px rgba(0,0,0,.15);z-index:5">
+          {api.REACTIONS.map(e => <button style={`width:42px;height:42px;border-radius:21px;font-size:22px;justify-content:center;${mine === e ? 'background:var(--accent-soft)' : ''}`} onClick={() => { setPicker(false); onReact(e) }}>{e}</button>)}
+        </div>}
         <button onClick={onOpen}><Icon name="chat" size={20} /> {p.commentCount || ''}</button>
       </div>
     </div>
   )
 }
 
-function Leaderboard({ posts, me }) {
+function Leaderboard({ posts, me, onProfile }) {
   const rows = api.leaderboard(posts)
   if (!rows.length) return <Empty icon="trophy" title="Nessun allenamento questa settimana" text="La classifica conta gli allenamenti condivisi negli ultimi 7 giorni." />
   return (
     <div class="card" style="padding:4px 14px">
       <div class="sub" style="padding:10px 0 4px">Ultimi 7 giorni · per volume</div>
       {rows.map((r, i) => (
-        <div class="lead-row">
+        <div class="lead-row" style="cursor:pointer" onClick={() => onProfile?.(r.author.id)}>
           <div class={'rank' + (i === 0 ? ' gold' : i === 1 ? ' silver' : i === 2 ? ' bronze' : '')}>{i < 3 ? ['🥇', '🥈', '🥉'][i] : i + 1}</div>
           <Avatar profile={r.author} sm />
           <div class="grow"><div class="ellipsis" style="font-weight:500">{nameOf(r.author)}{r.author.id === me ? ' (tu)' : ''}</div><div class="sub">{r.workouts} allenament{r.workouts === 1 ? 'o' : 'i'}</div></div>
@@ -178,18 +193,21 @@ export function PostDetail({ id, me, onClose, onChanged }) {
     setBusy(true)
     try { await api.addComment(me, id, text); setText(''); setList(await api.comments(id)); onChanged?.() } catch (e) { toast(errorText(e)) } finally { setBusy(false) }
   }
-  const toggleLike = async () => {
-    const liked = post.likeIds.includes(me)
-    setPost({ ...post, likeIds: liked ? post.likeIds.filter(x => x !== me) : [...post.likeIds, me] })
-    try { liked ? await api.unlike(me, id) : await api.like(me, id); onChanged?.() } catch (e) { toast(errorText(e)); load() }
+  const reactTo = async emoji => {
+    const before = post.reactions || {}
+    const target = !emoji || before[me] === emoji ? null : emoji
+    const next = { ...before }; if (target) next[me] = target; else delete next[me]
+    setPost({ ...post, reactions: next, likeIds: Object.keys(next) })
+    try { target ? await api.react(me, id, target) : await api.unlike(me, id); onChanged?.() } catch (e) { toast(errorText(e)); load() }
   }
+  const toggleLike = () => reactTo(post.likeIds.includes(me) ? null : '❤️')
 
   return (
     <Sheet full onClose={onClose} title="Post" right={post && post.user_id === me && <button class="icon-btn" style="color:var(--red)" onClick={() => setDel(true)} aria-label="Elimina"><Icon name="trash" size={19} /></button>}>
       <div style="overflow-y:auto;flex:1">
         {post === undefined ? <Spinner /> : post === null ? <Empty icon="info" title="Post non più disponibile" text="È stato eliminato." /> : (
           <>
-            <PostCard p={post} me={me} full onLike={toggleLike} />
+            <PostCard p={post} me={me} full onLike={toggleLike} onReact={reactTo} />
             <div style="margin-top:14px">
               {list.length === 0 && <div class="sub center" style="padding:14px">Nessun commento</div>}
               {list.map(c => (
@@ -224,7 +242,7 @@ export function PostDetail({ id, me, onClose, onChanged }) {
 // Amici
 // =====================================================================
 
-function FriendsList({ me, onChanged }) {
+function FriendsList({ me, onChanged, onProfile }) {
   const [rows, setRows] = useState(null)
   const [q, setQ] = useState('')
   const [results, setResults] = useState([])
@@ -276,7 +294,7 @@ function FriendsList({ me, onChanged }) {
           {friends.length === 0 && <div class="sub" style="padding:12px 0">Cerca il nome utente di un amico qui sopra.</div>}
           {friends.map(r => (
             <div class="list-item">
-              <Avatar profile={r.other} sm /><div class="grow"><div class="ellipsis">{nameOf(r.other)}</div><div class="sub">@{r.other?.username}</div></div>
+              <button class="row grow" style="text-align:left" onClick={() => onProfile?.(r.other?.id)}><Avatar profile={r.other} sm /><div class="grow"><div class="ellipsis">{nameOf(r.other)}</div><div class="sub">@{r.other?.username}</div></div></button>
               <button class="icon-btn" style="color:var(--sub)" onClick={() => setRemove(r)} aria-label="Rimuovi"><Icon name="more" size={18} /></button>
             </div>))}
         </Section>
