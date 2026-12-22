@@ -1,7 +1,7 @@
 import { sb } from './supabase.js'
 
 // Stesse tabelle e stesso formato dei post dell'app Android
-const POST_SELECT = 'id,user_id,kind,title,body,data,photo_path,created_at,profiles(id,username,display_name),likes(user_id),comments(count)'
+const POST_SELECT = 'id,user_id,kind,title,body,data,photo_path,created_at,profiles!posts_user_id_fkey(id,username,display_name),likes(user_id),comments(count)'
 const PROFILE = 'id,username,display_name'
 
 const ok = ({ data, error }) => { if (error) throw error; return data }
