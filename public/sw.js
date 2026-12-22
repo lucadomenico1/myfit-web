@@ -9,6 +9,7 @@ self.addEventListener('fetch', e => {
   if (req.method !== 'GET') return;
   const url = new URL(req.url);
   if (url.origin !== location.origin) return; // Supabase: sempre dalla rete
+  if (url.pathname.includes('/android/')) return; // APK e versione: sempre freschi
   if (req.mode === 'navigate') {
     // Pagina: prima la rete (così gli aggiornamenti arrivano subito), poi la copia salvata
     e.respondWith(fetch(req).then(r => { const c = r.clone(); caches.open(CACHE).then(ca => ca.put(req, c)); return r; })
